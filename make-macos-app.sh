@@ -47,7 +47,7 @@ VERSION="$(/usr/bin/python3 -c 'import json;print(json.load(open("version.json")
 if [ ! -x "$VENV" ]; then
     echo "Error: no virtualenv at $VENV"
     echo "Create one first:"
-    echo "  /usr/bin/env python3 -m venv .venv && ./.venv/bin/pip install pywebview bleak pillow pystray"
+    echo "  /usr/bin/env python3 -m venv .venv && ./.venv/bin/pip install pywebview bleak pillow pystray pyserial"
     exit 1
 fi
 if [ ! -w "$DEST" ]; then

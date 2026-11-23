@@ -734,6 +734,118 @@ def discover_address(preferred: str | None = None) -> str | None:
 # Hintergrund-Link
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# USB link
+# --------------------------------------------------------------------------
+# A plugged-in Clawdmeter can be fed over its USB cable instead of Bluetooth:
+# one JSON line per update, answered by a CLAWDMETER_ACK line. No pairing, so
+# none of macOS's Bluetooth reconnect trouble. Needs firmware with the USB data
+# path and pyserial; without either the app keeps using Bluetooth.
+
+USB_VID = 0x303A            # Espressif
+USB_PIDS = {0x1001}         # built-in USB-Serial-JTAG (ESP32-S3 / C6)
+USB_PROBE_TIMEOUT = 2.0
+USB_NEGATIVE_CACHE = 10.0   # do not re-probe a non-Clawdmeter port for this long
+_usb_not_clawdmeter: dict[str, float] = {}
+
+
+def _open_serial(port: str):
+    """Open the port without toggling DTR/RTS, which can reset an ESP32."""
+    import serial
+    s = serial.Serial()
+    s.port = port
+    s.baudrate = 115200
+    s.timeout = 0.5
+    s.write_timeout = 2
+    s.dtr = False
+    s.rts = False
+    s.open()
+    return s
+
+
+def usb_candidate_ports() -> list[str]:
+    """Serial ports that are Espressif USB-Serial-JTAG devices."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return []
+    now = time.time()
+    out = []
+    for info in list_ports.comports():
+        if info.vid != USB_VID or info.pid not in USB_PIDS:
+            continue
+        dev = info.device
+        if sys.platform == "darwin" and dev.startswith("/dev/tty."):
+            dev = "/dev/cu." + dev[len("/dev/tty."):]
+        if now - _usb_not_clawdmeter.get(dev, 0) < USB_NEGATIVE_CACHE:
+            continue
+        out.append(dev)
+    return out
+
+
+class _UsbClient:
+    """Serial port dressed up as the few BleakClient calls the link uses."""
+
+    def __init__(self, port: str, loop, ack_event):
+        self.port = port
+        self._loop = loop
+        self._ack_event = ack_event
+        self._hello = threading.Event()
+        self._ok = True
+        self._s = _open_serial(port)
+        self._reader = threading.Thread(target=self._read_lines, daemon=True,
+                                        name="clawdmeter-usb")
+        self._reader.start()
+
+    def probe(self) -> bool:
+        """True if the device on this port answers like a Clawdmeter."""
+        try:
+            self._write_raw(b"\nhello\n")
+        except Exception:
+            return False
+        return self._hello.wait(USB_PROBE_TIMEOUT)
+
+    def _read_lines(self) -> None:
+        while self._ok:
+            try:
+                line = self._s.readline()
+            except Exception:
+                self._ok = False
+                break
+            if not line:
+                continue
+            if b"CLAWDMETER_ACK" in line:
+                self._loop.call_soon_threadsafe(self._ack_event.set)
+            elif b"CLAWDMETER_HELLO" in line:
+                self._hello.set()
+
+    def _write_raw(self, data: bytes) -> None:
+        try:
+            self._s.write(data)
+            self._s.flush()
+        except Exception:
+            self._ok = False
+            raise
+
+    @property
+    def is_connected(self) -> bool:
+        return self._ok and self._s.is_open
+
+    async def write_gatt_char(self, _uuid, data, response=False) -> None:
+        import asyncio
+        await asyncio.to_thread(self._write_raw, bytes(data) + b"\n")
+
+    async def read_gatt_char(self, _uuid):
+        raise RuntimeError("not available over USB")
+
+    def close(self) -> None:
+        self._ok = False
+        try:
+            self._s.close()
+        except Exception:
+            pass
+
+
 class ClawdmeterLink:
     """Haelt die BLE-Verbindung zum Clawdmeter und schickt zyklisch Updates.
 
@@ -853,6 +965,16 @@ class ClawdmeterLink:
         import asyncio
         fails = 0
         while not self._stop.is_set():
+            # A Clawdmeter on the USB cable wins over Bluetooth.
+            try:
+                if await self._usb_session():
+                    fails = 0
+                    await self._sleep(1)
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._log(f"Clawdmeter USB: {e}")
             try:
                 preferred = self._address_provider()
             except Exception:
@@ -959,42 +1081,83 @@ class ClawdmeterLink:
             except Exception:
                 self._acks_supported = False   # older firmware: fire and forget
 
-            self._last_payload = None    # frische Sitzung, nichts zwischenlagern
-            self._last_anim = ""
-            self._last_screen_mode = None
-            while not self._stop.is_set() and client.is_connected:
-                await self._send_once(client)
-                await self._read_battery(client)
-                # Auf den naechsten Poll warten -- oder frueher, wenn das
-                # Geraet selbst um Daten bittet.
-                # In kleinen Scheiben warten, damit stop() sofort greift und
-                # damit ein Buddy-Wechsel schnell durchkommt.
-                refresh.clear()
-                waited = 0.0
-                since_resend = 0.0
-                while (waited < POLL_INTERVAL and not self._stop.is_set()
-                       and not refresh.is_set() and client.is_connected):
-                    try:
-                        await asyncio.wait_for(refresh.wait(), 1.0)
-                    except asyncio.TimeoutError:
-                        waited += 1.0
-                        since_resend += 1.0
-                        # Last write not confirmed: resend the same numbers
-                        # (no new API call) until the device takes them.
-                        if (self._unacked and self._last_payload is not None
-                                and since_resend >= ACK_RETRY):
-                            since_resend = 0.0
-                            await self._send_once(client, poll=False)
-                            continue
-                        # Der Buddy wechselt viel haeufiger als die Nutzungs-
-                        # zahlen. Solche Wechsel gehen ohne neue API-Abfrage
-                        # raus -- sonst wuerde jedes Blinzeln einen echten
-                        # Request kosten.
-                        if self._anim_changed():
-                            await self._send_once(client, poll=False)
+            await self._pump(client, refresh)
         # Ohne Verbindung ist der Ladestand unbekannt, nicht "wie zuletzt" -
         # ein stehengebliebener Wert waere schlimmer als gar keiner.
         self._set(connected=False, battery=None)
+
+    async def _pump(self, client, refresh) -> None:
+        """Send usage until the link drops. Same for Bluetooth and USB."""
+        import asyncio
+        self._last_payload = None    # frische Sitzung, nichts zwischenlagern
+        self._last_anim = ""
+        self._last_screen_mode = None
+        while not self._stop.is_set() and client.is_connected:
+            await self._send_once(client)
+            await self._read_battery(client)
+            # Auf den naechsten Poll warten -- oder frueher, wenn das
+            # Geraet selbst um Daten bittet.
+            # In kleinen Scheiben warten, damit stop() sofort greift und
+            # damit ein Buddy-Wechsel schnell durchkommt.
+            refresh.clear()
+            waited = 0.0
+            since_resend = 0.0
+            while (waited < POLL_INTERVAL and not self._stop.is_set()
+                   and not refresh.is_set() and client.is_connected):
+                try:
+                    await asyncio.wait_for(refresh.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    waited += 1.0
+                    since_resend += 1.0
+                    # Last write not confirmed: resend the same numbers
+                    # (no new API call) until the device takes them.
+                    if (self._unacked and self._last_payload is not None
+                            and since_resend >= ACK_RETRY):
+                        since_resend = 0.0
+                        await self._send_once(client, poll=False)
+                        continue
+                    # Der Buddy wechselt viel haeufiger als die Nutzungs-
+                    # zahlen. Solche Wechsel gehen ohne neue API-Abfrage
+                    # raus -- sonst wuerde jedes Blinzeln einen echten
+                    # Request kosten.
+                    if self._anim_changed():
+                        await self._send_once(client, poll=False)
+
+    async def _usb_session(self) -> bool:
+        """Run one session over USB if a Clawdmeter is plugged in.
+
+        Returns False straight away when none is found, so the caller falls
+        back to Bluetooth."""
+        import asyncio
+        ports = usb_candidate_ports()
+        if not ports:
+            return False
+        loop = asyncio.get_running_loop()
+        for port in ports:
+            ack_event = asyncio.Event()
+            try:
+                client = await asyncio.to_thread(_UsbClient, port, loop, ack_event)
+            except Exception as e:
+                self._log(f"Clawdmeter USB: {port} busy or gone ({e})")
+                _usb_not_clawdmeter[port] = time.time()
+                continue
+            try:
+                if not await asyncio.to_thread(client.probe):
+                    _usb_not_clawdmeter[port] = time.time()
+                    continue
+                self._set(connected=True, last_error=None, address=port,
+                          battery=None)
+                self._log(f"Clawdmeter verbunden (USB {port})")
+                self._ack_event = ack_event
+                self._acks_supported = True
+                self._unacked = 0
+                await self._pump(client, asyncio.Event())
+                self._log("Clawdmeter USB getrennt")
+                return True
+            finally:
+                client.close()
+                self._set(connected=False)
+        return False
 
     async def _read_battery(self, client) -> None:
         """Ladestand lesen. Fehlt der Dienst, bleibt der Wert None - das ist

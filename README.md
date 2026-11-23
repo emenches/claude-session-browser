@@ -93,7 +93,7 @@ xcode-select --install              # for xcrun clang, if you do not have it
 git clone https://github.com/ryanmaule/claude-session-browser
 cd claude-session-browser
 /usr/bin/env python3 -m venv .venv
-./.venv/bin/pip install pywebview bleak pillow pystray
+./.venv/bin/pip install pywebview bleak pillow pystray pyserial
 ./make-macos-app.sh                 # installs into /Applications
 ```
 
@@ -118,7 +118,7 @@ What differs from Windows:
 ```bash
 git clone https://github.com/ryanmaule/claude-session-browser.git
 cd claude-session-browser
-pip install pywebview pystray Pillow bleak
+pip install pywebview pystray Pillow bleak pyserial
 python3 claude_sessions.py
 ```
 
