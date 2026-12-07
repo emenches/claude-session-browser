@@ -253,6 +253,40 @@ def renew_token(log=None) -> bool:
         _renew_lock.release()
 
 
+def login_problem() -> str | None:
+    """Why there is no usable token, in words a user can act on.
+
+    Claude Code keeps the login entry after a sign-in ends but empties the
+    tokens and records why (e.g. loginEnded = "time_limit" once the refresh
+    token reaches its maximum age). No app can renew that; only a new
+    browser sign-in can."""
+    blobs = []
+    for path in _credential_candidates():
+        try:
+            blobs.append(path.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(["security", "find-generic-password", "-s",
+                                  KEYCHAIN_SERVICE, "-w"], capture_output=True,
+                                 text=True, timeout=10)
+            blobs.append(out.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for blob in blobs:
+        try:
+            oauth = json.loads(blob).get("claudeAiOauth")
+        except (AttributeError, TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(oauth, dict) and not oauth.get("accessToken"):
+            reason = oauth.get("loginEnded") or "signed out"
+            return (f"Claude Code sign-in ended ({reason}). "
+                    "Run `claude` in Terminal, then /login.")
+    return ("No Claude Code login found. "
+            "Run `claude` in Terminal, then /login.")
+
+
 def _read_token_raw() -> str | None:
     """Liest den Claude-OAuth-Token aus Credentials-Datei oder Schluesselbund."""
     blob = _read_credentials_blob()
@@ -1210,6 +1244,18 @@ class ClawdmeterLink:
         except Exception:
             return ""
 
+    def _report_problem(self, problem: str | None) -> None:
+        """Show why no numbers go out, in the app and once in the log.
+
+        These used to only reach the status line, so the log showed a live
+        connection and nothing else while the device sat on "No data"."""
+        if problem:
+            self._set(last_error=problem)
+        if problem != getattr(self, "_last_problem", None):
+            self._last_problem = problem
+            if problem:
+                self._log(f"Clawdmeter: no data to send: {problem}")
+
     async def _send_once(self, client, poll: bool = True) -> None:
         import asyncio
         if poll or self._last_payload is None:
@@ -1218,12 +1264,14 @@ class ClawdmeterLink:
             # blockieren -- und damit die BLE-Benachrichtigungen mit.
             token = await asyncio.to_thread(read_token, self._log)
             if not token:
-                self._set(last_error="Kein Claude-Token gefunden")
+                problem = await asyncio.to_thread(login_problem)
+                self._report_problem(problem)
                 return
             payload, meta = await asyncio.to_thread(poll_usage_meta, token)
             if not payload:
-                self._set(last_error="API-Abfrage fehlgeschlagen")
+                self._report_problem("API-Abfrage fehlgeschlagen")
                 return
+            self._report_problem(None)
             self._last_payload = payload
             # Die Limit-Ueberwachung mitfuettern, damit sie nicht dieselben
             # Header ein zweites Mal abfragen muss.
